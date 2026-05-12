@@ -1,0 +1,292 @@
+"""
+Bidirectional Quantum Teleportation (1 <-> 1) via Two GHZ States
+=================================================================
+Based on: Verma, "Bidirectional Quantum Teleportation by Using Two
+GHZ-States as the Quantum Channel," IEEE Commun. Lett., 2021.
+
+QUBIT LAYOUT (8 qubits total)
+------------------------------
+  q0  : Alice's unknown state  |Ia> = a0|0> + a1|1>
+  q1  : GHZ-1 qubit-1  (Alice holds)
+  q2  : GHZ-1 qubit-2  (Bob   holds)  <- receives Alice's state
+  q3  : GHZ-1 qubit-3  (Bob   holds)
+  q4  : GHZ-2 qubit-4  (Bob   holds)
+  q5  : GHZ-2 qubit-5  (Bob   holds)
+  q6  : GHZ-2 qubit-6  (Alice holds)  <- receives Bob's state
+  q7  : Bob's  unknown state  |Ib> = b0|0> + b1|1>
+
+QUANTUM CHANNEL
+---------------
+  |C6> = |GHZ>_{1,2,3} ⊗ |GHZ>_{4,5,6}
+       = 1/2 (|000000> + |000111> + |111000> + |111111>)_{1,2,3,4,5,6}
+
+  Alice possesses qubits 1 & 6.
+  Bob   possesses qubits 2, 3, 4 & 5.
+
+PROTOCOL STEPS (1 <-> 1 symmetric adaptation)
+----------------------------------------------
+Step 1 – Local CNOT operations
+  Alice : CNOT(q0 → q1)   [control=q0, target=q1]
+  Bob   : CNOT(q7 → q5)   [control=q7, target=q5]
+
+Step 2 – Hadamard (Bell-basis projection preparation)
+  Alice : H(q0)
+  Bob   : H(q7)
+
+Step 3 – Measure Alice's qubits q0, q1  (Bell measurement on Alice side)
+         Measure Bob's   qubits q7, q5  (Bell measurement on Bob   side)
+
+Step 4 – Classical communication & Unitary corrections
+  Bob   corrects q2 (and q3) based on Alice's measurement (m0, m1)
+  Alice corrects q6           based on Bob's   measurement (m7, m5)
+
+  Correction table (same Pauli logic as standard teleportation):
+    m_control=0, m_target=0  →  I
+    m_control=0, m_target=1  →  X
+    m_control=1, m_target=0  →  Z
+    m_control=1, m_target=1  →  ZX
+
+  For q2: corrections from (m0, m1)
+  For q6: corrections from (m7, m5)
+
+  After corrections, due to GHZ entanglement structure,
+  q3 mirrors q2 and will also carry Alice's state encoded
+  in the GHZ subsystem; the primary recovered qubit is q2.
+
+NOTE ON GHZ CHANNEL STRUCTURE
+------------------------------
+The GHZ state |GHZ>_{1,2,3} = (|000> + |111>)/√2 entangles
+qubits 1,2,3 together. After Alice's Bell measurement on (q0,q1),
+qubits q2 and q3 collapse to a correlated state. Standard Pauli
+corrections on q2 are sufficient to recover Alice's state on q2.
+Similarly for the second GHZ and Bob->Alice direction.
+"""
+
+from qiskit import QuantumCircuit, QuantumRegister, ClassicalRegister
+from qiskit.quantum_info import (
+    Statevector,
+    DensityMatrix,
+    partial_trace,
+    state_fidelity,
+)
+import numpy as np
+
+# ======================================================
+# INITIAL STATES
+# ======================================================
+
+a0 = 0.6
+a1 = np.sqrt(1 - a0**2)
+
+b0 = 0.8
+b1 = np.sqrt(1 - b0**2)
+
+print("=" * 60)
+print("BIDIRECTIONAL QUANTUM TELEPORTATION")
+print("Two GHZ States as Quantum Channel  (1 <-> 1)")
+print("=" * 60)
+print(f"Alice's state |Ia> : {a0:.4f}|0> + {a1:.4f}|1>")
+print(f"Bob's   state |Ib> : {b0:.4f}|0> + {b1:.4f}|1>")
+
+alice_ref = DensityMatrix(Statevector([a0, a1]))
+bob_ref   = DensityMatrix(Statevector([b0, b1]))
+
+# ======================================================
+# PAULI GATES FOR CORRECTIONS
+# ======================================================
+
+I_gate = np.eye(2, dtype=complex)
+
+X_gate = np.array([[0, 1],
+                   [1, 0]], dtype=complex)
+
+Z_gate = np.array([[1,  0],
+                   [0, -1]], dtype=complex)
+
+corr = {
+    (0, 0): I_gate,
+    (0, 1): X_gate,
+    (1, 0): Z_gate,
+    (1, 1): Z_gate @ X_gate,
+}
+
+# ======================================================
+# BUILD THE BQT CIRCUIT
+#
+# Qubit index map:
+#   0 = Alice's unknown qubit
+#   1 = GHZ-1 qubit-1 (Alice)
+#   2 = GHZ-1 qubit-2 (Bob)   <-- Bob receives Alice's state here
+#   3 = GHZ-1 qubit-3 (Bob)
+#   4 = GHZ-2 qubit-4 (Bob)
+#   5 = GHZ-2 qubit-5 (Bob)
+#   6 = GHZ-2 qubit-6 (Alice) <-- Alice receives Bob's state here
+#   7 = Bob's unknown qubit
+# ======================================================
+
+qc = QuantumCircuit(8)
+
+# --- Load unknown states ---
+qc.initialize([a0, a1], 0)   # Alice's state
+qc.initialize([b0, b1], 7)   # Bob's state
+
+qc.barrier(label="init")
+
+# --- Build GHZ channel: |GHZ>_{1,2,3} ---
+qc.h(1)
+qc.cx(1, 2)
+qc.cx(1, 3)
+
+# --- Build GHZ channel: |GHZ>_{4,5,6} ---
+qc.h(4)
+qc.cx(4, 5)
+qc.cx(4, 6)
+
+qc.barrier(label="GHZ channel ready")
+
+# --- Step 1: Local CNOT operations ---
+# Alice: CNOT with her unknown qubit (q0) controlling her GHZ qubit (q1)
+qc.cx(0, 1)
+
+# Bob: CNOT with his unknown qubit (q7) controlling his GHZ qubit (q5)
+qc.cx(7, 5)
+
+qc.barrier(label="step1: local CNOTs")
+
+# --- Step 2: Hadamard for Bell-basis measurement ---
+qc.h(0)
+qc.h(7)
+
+qc.barrier(label="step2: Hadamard")
+
+print("\n")
+print("=" * 60)
+print("BQT CIRCUIT (before measurement)")
+print("=" * 60)
+
+try:
+    display(qc.draw('mpl'))
+except Exception:
+    print(qc.draw())
+
+# ======================================================
+# STATEVECTOR BEFORE MEASUREMENT
+# ======================================================
+
+sv = Statevector.from_instruction(qc)
+
+# ======================================================
+# HELPER: embed a 2x2 gate into 8-qubit space
+# Qiskit ordering: qubit 0 is least significant bit
+# ======================================================
+
+def full_gate(g, target, n=8):
+    """
+    Build the full 2^n x 2^n unitary that applies gate g
+    to qubit `target` (Qiskit convention: qubit 0 = LSB).
+    """
+    ops = [I_gate] * n
+    ops[target] = g
+
+    # Build from qubit n-1 (MSB) down to 0 (LSB)
+    U = ops[n - 1]
+    for i in range(n - 2, -1, -1):
+        U = np.kron(U, ops[i])
+    return U
+
+# ======================================================
+# SIMULATE ALL 16 MEASUREMENT OUTCOMES
+#
+# Measured qubits:
+#   Alice measures q0 (m0) and q1 (m1)
+#   Bob   measures q7 (m7) and q5 (m5)
+#
+# Correction targets:
+#   q2  corrected by (m0, m1)  --> Bob recovers Alice's state
+#   q6  corrected by (m7, m5)  --> Alice recovers Bob's state
+# ======================================================
+
+results_q2 = []   # (probability, fidelity) for q2
+results_q6 = []   # (probability, fidelity) for q6
+
+print("\n")
+print("=" * 60)
+print("MEASUREMENT OUTCOMES & FIDELITIES")
+print("=" * 60)
+print(f"{'(m0,m1,m7,m5)':<18} {'P':>8} {'F(q2~Ia)':>12} {'F(q6~Ib)':>12}")
+print("-" * 60)
+
+for m0 in range(2):       # Alice's control qubit
+    for m1 in range(2):   # Alice's GHZ-1 qubit
+        for m7 in range(2):   # Bob's control qubit
+            for m5 in range(2):   # Bob's GHZ-2 qubit
+
+                vec  = sv.data.copy()
+                keep = np.zeros(2**8, dtype=complex)
+
+                # Project onto the measurement outcome (m0, m1, m7, m5)
+                for k in range(2**8):
+                    bit0 = (k >> 0) & 1   # qubit 0
+                    bit1 = (k >> 1) & 1   # qubit 1
+                    bit5 = (k >> 5) & 1   # qubit 5
+                    bit7 = (k >> 7) & 1   # qubit 7
+
+                    if bit0 == m0 and bit1 == m1 and bit7 == m7 and bit5 == m5:
+                        keep[k] = vec[k]
+
+                # Probability of this outcome
+                prob = np.real(np.dot(keep.conj(), keep))
+                if prob < 1e-12:
+                    continue
+
+                # Normalize post-measurement state
+                keep /= np.sqrt(prob)
+                post = Statevector(keep)
+
+                # Apply corrections
+                #   q2 corrected by (m0, m1)
+                #   q6 corrected by (m7, m5)
+                U_q2 = full_gate(corr[(m0, m1)], 2)
+                U_q6 = full_gate(corr[(m7, m5)], 6)
+
+                final = Statevector(U_q6 @ U_q2 @ post.data)
+
+                # Trace out everything except q2 to get Bob's recovered state
+                # Trace out qubits: all except index 2
+                # partial_trace traces OUT the listed indices
+                dm_q2 = partial_trace(final, [0, 1, 3, 4, 5, 6, 7])
+
+                # Trace out everything except q6 to get Alice's recovered state
+                dm_q6 = partial_trace(final, [0, 1, 2, 3, 4, 5, 7])
+
+                fq2 = state_fidelity(dm_q2, alice_ref)
+                fq6 = state_fidelity(dm_q6, bob_ref)
+
+                results_q2.append((prob, fq2))
+                results_q6.append((prob, fq6))
+
+                print(f"({m0},{m1},{m7},{m5})"
+                      f"{prob:>16.4f}"
+                      f"{fq2:>12.6f}"
+                      f"{fq6:>12.6f}")
+
+# ======================================================
+# AVERAGE FIDELITY (weighted by probability)
+# ======================================================
+
+avg_q2 = sum(p * f for p, f in results_q2)
+avg_q6 = sum(p * f for p, f in results_q6)
+
+print("\n")
+print("=" * 60)
+print("AVERAGE FIDELITY")
+print("=" * 60)
+print(f"Bob   received Alice's state (q2) : {avg_q2:.6f}")
+print(f"Alice received Bob's   state (q6) : {avg_q6:.6f}")
+
+print("\n")
+if avg_q2 > 0.999 and avg_q6 > 0.999:
+    print("✓  Bidirectional teleportation SUCCESSFUL  (fidelity ≈ 1)")
+else:
+    print("✗  Teleportation FAILED")
+    print(f"   Check correction table or qubit assignments.")
